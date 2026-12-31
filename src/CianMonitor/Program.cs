@@ -21,7 +21,9 @@ var checkedAt = DateTimeOffset.UtcNow.ToString("O");
 ScanStatus status;
 try
 {
-    var scan = await ScanAsync(agentId);
+    // RealtyAPI иногда отвечает message=Success и total>0, но с пустым searchResults.
+    // Повторяем с нарастающими паузами: 10 + 40 + 70 = 120 минут (до 2 часов).
+    var scan = await ScanWithRetriesAsync(agentId, [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(40), TimeSpan.FromMinutes(70)]);
     var previousActive = state.Listings.Values.Count(x => x.Status.StartsWith("В профиле", StringComparison.Ordinal));
     if (previousActive >= 2 && scan.SeenIds.Count < previousActive / 2)
         throw new InvalidOperationException($"Список подозрительно сократился: было {previousActive}, найдено {scan.SeenIds.Count}. Статусы сохранены до следующей проверки");
@@ -85,6 +87,24 @@ File.WriteAllText(Path.Combine(sitePath, "status.json"), JsonSerializer.Serializ
 WriteExcel(Path.Combine(sitePath, "cian-monitor.xlsx"), state.Listings.Values, archive.Listings);
 return status.Ok ? 0 : 1;
 
+static async Task<ScanResult> ScanWithRetriesAsync(string agentId, TimeSpan[] retryDelays)
+{
+    var maxAttempts = retryDelays.Length + 1;
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            return await ScanAsync(agentId);
+        }
+        catch (TransientScanException ex) when (attempt < maxAttempts)
+        {
+            var delay = retryDelays[attempt - 1];
+            Console.Error.WriteLine($"Попытка {attempt}/{maxAttempts}: {ex.Message}; повтор через {delay.TotalMinutes:0} мин");
+            await Task.Delay(delay);
+        }
+    }
+}
+
 static async Task<ScanResult> ScanAsync(string agentId)
 {
     var key = Environment.GetEnvironmentVariable("REALTYAPI_KEY");
@@ -105,6 +125,8 @@ static async Task<ScanResult> ScanAsync(string agentId)
         if (GetString(root, "message") != "Success" || !root.TryGetProperty("searchResults", out var offers) || offers.ValueKind != JsonValueKind.Array)
             throw new InvalidOperationException("RealtyAPI вернул неожиданный ответ; архив не изменён");
         total ??= GetInt(root, "total") ?? throw new InvalidOperationException("RealtyAPI не указал общее число объявлений");
+        if (offers.GetArrayLength() == 0)
+            throw new TransientScanException($"RealtyAPI вернул пустой searchResults на странице {page} при total={total}; архив не изменён");
         foreach (var offer in offers.EnumerateArray())
         {
             var id = GetLong(offer, "id")?.ToString(CultureInfo.InvariantCulture);
@@ -118,7 +140,7 @@ static async Task<ScanResult> ScanAsync(string agentId)
         if (page == 100) throw new InvalidOperationException("Превышен лимит страниц RealtyAPI; архив не изменён");
     }
     if (result.SeenIds.Count != total)
-        throw new InvalidOperationException($"RealtyAPI сообщил {total} объявлений, получено {result.SeenIds.Count}; архив не изменён");
+        throw new TransientScanException($"RealtyAPI сообщил {total} объявлений, получено {result.SeenIds.Count}; архив не изменён");
     return result;
 }
 
@@ -419,3 +441,4 @@ public sealed class ScanResult
     public Dictionary<string, Listing> Items { get; set; } = [];
     public List<string> Errors { get; set; } = [];
 }
+public sealed class TransientScanException(string message) : Exception(message);
